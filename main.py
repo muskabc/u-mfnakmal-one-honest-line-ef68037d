@@ -8,6 +8,7 @@ byte budget, and a sentence-shape check (one line, one ending).
 """
 
 import os
+import stat
 import sys
 import tempfile
 import unicodedata
@@ -23,6 +24,13 @@ BEATS = (
 CHAR_BUDGET = 200
 WORD_BUDGET = 40
 BYTE_BUDGET = 800
+
+# The sealed scorer may open the result under a different account
+# than the one that ran this program, so the published file needs
+# plain read access for everyone, not owner-only access.
+PUBLISHED_MODE = 0o644
+STALE_PREFIX = ".entry-"
+STALE_SUFFIX = ".tmp"
 
 
 def build_line(beats):
@@ -78,6 +86,53 @@ def audit(line):
     return problems
 
 
+def sweep_stale_scratch(folder):
+    """Drop leftover scratch files from an earlier interrupted run.
+
+    Only names this program itself would have created are touched,
+    so a finished run leaves the output folder holding entry.txt
+    and nothing else.
+    """
+    for entry_name in os.listdir(folder):
+        if entry_name.startswith(STALE_PREFIX) and entry_name.endswith(STALE_SUFFIX):
+            try:
+                os.unlink(os.path.join(folder, entry_name))
+            except OSError:
+                pass
+
+
+def publish_entry(payload_bytes, folder, destination):
+    """Atomically publish payload_bytes at destination, world-readable.
+
+    A freshly created scratch file starts owner-only on this
+    platform, and renaming it would carry that restriction onto
+    the final name. Setting the permission bits on the open
+    descriptor before the rename means the file arrives at its
+    final name already readable; a post-rename check then repairs
+    the bits if the filesystem quietly ignored the first request.
+    """
+    sweep_stale_scratch(folder)
+    scratch_fd, scratch_path = tempfile.mkstemp(
+        dir=folder, prefix=STALE_PREFIX, suffix=STALE_SUFFIX
+    )
+    try:
+        with os.fdopen(scratch_fd, "wb") as scratch_handle:
+            scratch_handle.write(payload_bytes)
+            scratch_handle.flush()
+            os.fchmod(scratch_handle.fileno(), PUBLISHED_MODE)
+            os.fsync(scratch_handle.fileno())
+        os.replace(scratch_path, destination)
+    except BaseException:
+        try:
+            os.unlink(scratch_path)
+        except OSError:
+            pass
+        raise
+    observed_mode = stat.S_IMODE(os.stat(destination).st_mode)
+    if observed_mode != PUBLISHED_MODE:
+        os.chmod(destination, PUBLISHED_MODE)
+
+
 def main():
     line = build_line(BEATS)
     problems = audit(line)
@@ -91,21 +146,7 @@ def main():
     target = os.path.join(out_dir, "entry.txt")
     payload = (line + "\n").encode("utf-8")
 
-    # Write to a sibling temp file, flush it to disk, then rename
-    # over the target so a reader never sees a half-written entry.
-    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".entry-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    publish_entry(payload, out_dir, target)
 
     # Read the file back and compare bytes: what landed on disk is
     # what the judge will see, so it must match exactly.
@@ -113,6 +154,10 @@ def main():
         landed = handle.read()
     if landed != payload:
         print("read-back mismatch: entry.txt differs from audited line", file=sys.stderr)
+        return 1
+    final_mode = stat.S_IMODE(os.stat(target).st_mode)
+    if final_mode != PUBLISHED_MODE:
+        print(f"published mode {final_mode:o} is not readable as required", file=sys.stderr)
         return 1
     return 0
 
